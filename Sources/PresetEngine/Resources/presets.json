@@ -1,0 +1,91 @@
+[
+  {
+    "id": "cinema-hdr",
+    "name": "Cinema HDR",
+    "summary": "Ask macOS for HDR. Picture mode stays a research lead.",
+    "settings": [
+      {"key": "macos.hdr", "requirement": "required", "value": {"kind": "bool", "bool": true}},
+      {"key": "monitor.pictureMode", "requirement": "optional", "value": {"kind": "semantic", "name": "displayHDR"}},
+      {"key": "monitor.brightnessIntelligence", "requirement": "optional", "value": {"kind": "semantic", "name": "off"}},
+      {"key": "monitor.brightness", "requirement": "optional", "value": {"kind": "modeManaged"}},
+      {"key": "monitor.contrast", "requirement": "optional", "value": {"kind": "semantic", "name": "default"}},
+      {"key": "macos.nightShift", "requirement": "optional", "value": {"kind": "bool", "bool": false}}
+    ],
+    "policy": {"unsupported": "skipAndReport", "requiredFailure": "rollback"}
+  },
+  {
+    "id": "cinema-sdr",
+    "name": "Cinema SDR",
+    "summary": "Ask macOS to leave HDR. Rec.709 and brightness are not applied.",
+    "settings": [
+      {"key": "macos.hdr", "requirement": "required", "value": {"kind": "bool", "bool": false}},
+      {"key": "monitor.pictureMode", "requirement": "optional", "value": {"kind": "semantic", "name": "rec709"}},
+      {"key": "monitor.brightnessIntelligence", "requirement": "optional", "value": {"kind": "semantic", "name": "off"}},
+      {"key": "monitor.brightness", "requirement": "optional", "value": {"kind": "percentRange", "min": 25, "max": 35}},
+      {"key": "monitor.contrast", "requirement": "optional", "value": {"kind": "semantic", "name": "default"}},
+      {"key": "monitor.colorTemperature", "requirement": "optional", "value": {"kind": "semantic", "name": "d65"}},
+      {"key": "monitor.gamma", "requirement": "optional", "value": {"kind": "semantic", "name": "2.2"}},
+      {"key": "macos.nightShift", "requirement": "optional", "value": {"kind": "bool", "bool": false}}
+    ],
+    "policy": {"unsupported": "skipAndReport", "requiredFailure": "rollback"}
+  },
+  {
+    "id": "cinema-hdri",
+    "name": "Cinema HDRi",
+    "summary": "HDR signal with Cinema HDRi recorded only as a wish. B.I.+ is linked on this monitor and is not written.",
+    "settings": [
+      {"key": "macos.hdr", "requirement": "required", "value": {"kind": "bool", "bool": true}},
+      {"key": "monitor.pictureMode", "requirement": "optional", "value": {"kind": "semantic", "name": "cinemaHDRi"}},
+      {"key": "monitor.brightnessIntelligence", "requirement": "optional", "value": {"kind": "semantic", "name": "automatic"}},
+      {"key": "monitor.brightness", "requirement": "optional", "value": {"kind": "modeManaged"}},
+      {"key": "monitor.contrast", "requirement": "optional", "value": {"kind": "semantic", "name": "default"}}
+    ],
+    "policy": {"unsupported": "skipAndReport", "requiredFailure": "rollback"}
+  },
+  {
+    "id": "productivity",
+    "name": "Productivity",
+    "summary": "SDR desk. Standard mode and Brightness Intelligence+ are research leads.",
+    "settings": [
+      {"key": "macos.hdr", "requirement": "required", "value": {"kind": "bool", "bool": false}},
+      {"key": "monitor.pictureMode", "requirement": "optional", "value": {"kind": "semantic", "name": "standard"}},
+      {"key": "monitor.brightnessIntelligence", "requirement": "optional", "value": {"kind": "semantic", "name": "on"}},
+      {"key": "monitor.brightness", "requirement": "optional", "value": {"kind": "percentRange", "min": 45, "max": 60}},
+      {"key": "monitor.contrast", "requirement": "optional", "value": {"kind": "semantic", "name": "default"}},
+      {"key": "macos.nightShift", "requirement": "optional", "value": {"kind": "userChoice"}}
+    ],
+    "policy": {"unsupported": "skipAndReport", "requiredFailure": "rollback"}
+  },
+  {
+    "id": "night",
+    "name": "Night",
+    "summary": "SDR and a dimmer wish. Warm colour is not a verified control.",
+    "settings": [
+      {"key": "macos.hdr", "requirement": "required", "value": {"kind": "bool", "bool": false}},
+      {"key": "monitor.pictureMode", "requirement": "optional", "value": {"kind": "semantic", "name": "user"}},
+      {"key": "monitor.brightnessIntelligence", "requirement": "optional", "value": {"kind": "semantic", "name": "off"}},
+      {"key": "monitor.brightness", "requirement": "optional", "value": {"kind": "percentRange", "min": 10, "max": 20}},
+      {"key": "monitor.contrast", "requirement": "optional", "value": {"kind": "semantic", "name": "default"}},
+      {"key": "monitor.colorTemperature", "requirement": "optional", "value": {"kind": "semantic", "name": "warm"}},
+      {"key": "monitor.gamma", "requirement": "optional", "value": {"kind": "semantic", "name": "2.2"}},
+      {"key": "macos.nightShift", "requirement": "optional", "value": {"kind": "userChoice"}}
+    ],
+    "policy": {"unsupported": "skipAndReport", "requiredFailure": "rollback"}
+  },
+  {
+    "id": "reading",
+    "name": "Reading",
+    "summary": "SDR with Low Blue Light recorded as a wish, not a command.",
+    "settings": [
+      {"key": "macos.hdr", "requirement": "required", "value": {"kind": "bool", "bool": false}},
+      {"key": "monitor.pictureMode", "requirement": "optional", "value": {"kind": "semantic", "name": "lowBlueLight"}},
+      {"key": "monitor.brightness", "requirement": "optional", "value": {"kind": "percentRange", "min": 20, "max": 35}},
+      {"key": "monitor.contrast", "requirement": "optional", "value": {"kind": "semantic", "name": "default"}},
+      {"key": "monitor.colorTemperature", "requirement": "optional", "value": {"kind": "semantic", "name": "warm"}},
+      {"key": "monitor.gamma", "requirement": "optional", "value": {"kind": "modeManaged"}},
+      {"key": "macos.nightShift", "requirement": "optional", "value": {"kind": "userChoice"}},
+      {"key": "monitor.brightnessIntelligence", "requirement": "optional", "value": {"kind": "userChoice"}}
+    ],
+    "policy": {"unsupported": "skipAndReport", "requiredFailure": "rollback"}
+  }
+]

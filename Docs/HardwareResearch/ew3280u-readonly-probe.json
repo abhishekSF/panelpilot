@@ -1,0 +1,53 @@
+{
+  "capabilityLabel": "unverified-until-repeated",
+  "capabilityString": "(prot(monitor)type(LCD)model(EW3280U)cmds(01 02 03 07 0C E3 F3)vcp(02 04 05 08 0B 0C 10 12 14(04 05 08 0B) 16 18 1A 52 60(0F 10 11 12) 62  86(01 02 05) 87 8D(01 02) AC AE B2 B6 C0 C6 C8 C9 CA(01 02) CC(01 02 03 04 05 06 07 09 0A 0B 0D 0E 12 14 1A 1E 1F 20) D6(01 05) D8 DC(00 03 0B 0C 0E 0F 10 11 12 13 14) DF E2(00 01) E3(00 01) E7(00 01) E8(00 01) E9(00 01 02 03) EA(00 01 02 03 04 05) EF(00 01) F0(00 01 02) F1(00 01) F2(14 28 3C 50 64) F4(00 01) F5(00 01) F6(00 01) F7(00 01) F8(00 0A 14 1E) F9)mswhql(1)asset_eep(40)mccs_ver(2.2))",
+  "chipAddress": "0x37",
+  "edidAttempts": [
+    "status 0, vendor BNQ",
+    "status 0, vendor GSM"
+  ],
+  "errors": [],
+  "label": "unverified-until-repeated",
+  "manufactureWeek": 8,
+  "manufactureYear": 2021,
+  "matchedVendor": "BNQ",
+  "note": "Read-only. Every value stays unverified until the same read is repeated on another day.",
+  "productID": "0x7954",
+  "productName": "BenQ EW3280U",
+  "readOffset": "0x51",
+  "readings": [
+    {
+      "code": "0x10",
+      "current": 100,
+      "durationMs": 71,
+      "label": "unverified-until-repeated",
+      "maximum": 100,
+      "outcome": "read",
+      "semantic": "brightness",
+      "type": "0x00"
+    },
+    {
+      "code": "0x12",
+      "current": 50,
+      "durationMs": 64,
+      "label": "unverified-until-repeated",
+      "maximum": 100,
+      "outcome": "read",
+      "semantic": "contrast",
+      "type": "0x00"
+    },
+    {
+      "code": "0x62",
+      "current": 41,
+      "durationMs": 63,
+      "label": "unverified-until-repeated",
+      "maximum": 50,
+      "outcome": "read",
+      "semantic": "volume",
+      "type": "0x00"
+    }
+  ],
+  "schemaVersion": 1,
+  "vcpWritesAttempted": 0,
+  "writesPerformed": false
+}
