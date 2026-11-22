@@ -234,6 +234,10 @@ public final class ReadOnlyAVTransport: DDCTransport, @unchecked Sendable {
     }
 
     public func perform(_ operation: DDCOperation) async throws -> DDCResponse {
+        try await BlockingIO.value { try self.performBlocking(operation) }
+    }
+
+    private func performBlocking(_ operation: DDCOperation) throws -> DDCResponse {
         switch operation {
         case .setVCP:
             throw DDCError.refused("read-only transport does not send set VCP")
@@ -287,7 +291,7 @@ public final class ReadOnlyAVTransport: DDCTransport, @unchecked Sendable {
 }
 
 public enum ReadOnlyProbe {
-    public static func run() -> ReadOnlyProbeReport {
+    public static func run() async -> ReadOnlyProbeReport {
         var report = ReadOnlyProbeReport(
             schemaVersion: 1,
             label: "unverified-until-repeated",
@@ -358,13 +362,14 @@ public enum ReadOnlyProbe {
         report.chipAddress = String(format: "0x%02X", match.service.chipAddress)
 
         let transport = ReadOnlyAVTransport(symbols: symbols, service: match.service)
+        let channel = DDCChannel(transport: transport, timeoutNanoseconds: 2_000_000_000, failureLimit: 1)
         let names: [UInt8: String] = [0x10: "brightness", 0x12: "contrast", 0x62: "volume"]
         var busAnswered = false
         for operation in ProbePlan.standardReads {
             guard case let .getVCP(code) = operation else { continue }
             let started = Date()
             do {
-                let response = try awaitSync { try await transport.perform(operation) }
+                let response = try await channel.send(operation)
                 busAnswered = true
                 let reading = reading(for: code, name: names[code] ?? "vcp", response: response, started: started, raw: nil)
                 report.readings.append(reading)
@@ -391,7 +396,7 @@ public enum ReadOnlyProbe {
             var nullRetries = 0
             for _ in 0..<24 {
                 do {
-                    let chunk = try transport.capabilityFragment(at: offset)
+                    let chunk = try await BlockingIO.value { try transport.capabilityFragment(at: offset) }
                     if chunk.data.isEmpty { break }
                     if chunk.offset != offset {
                         let ascii = String(decoding: chunk.data, as: UTF8.self)
@@ -464,43 +469,54 @@ public enum ReadOnlyProbe {
     }
 }
 
-private func awaitSync<T>(_ work: @escaping () async throws -> T) throws -> T {
-    let box = TransferBox<Result<T, Error>>()
-    let semaphore = DispatchSemaphore(value: 0)
-    Task {
-        do {
-            let value = try await work()
-            box.set(.success(value))
-        } catch {
-            box.set(.failure(error))
+enum BlockingIO {
+    static func value<T>(_ body: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    continuation.resume(returning: try body())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
-        semaphore.signal()
     }
-    semaphore.wait()
-    return try box.value!.get()
 }
 
-private final class TransferBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: T?
-    func set(_ value: T) {
-        lock.lock()
-        stored = value
-        lock.unlock()
+public struct VerifiedWrite: Equatable, Sendable {
+    public var code: UInt8
+    public var requested: UInt16
+    public var maximum: UInt16
+    public var readback: UInt16
+
+    public init(code: UInt8, requested: UInt16, maximum: UInt16, readback: UInt16) {
+        self.code = code
+        self.requested = requested
+        self.maximum = maximum
+        self.readback = readback
     }
-    var value: T? {
-        lock.lock()
-        defer { lock.unlock() }
-        return stored
+}
+
+public enum VCPWriteCheck {
+    public static func withinMaximum(value: UInt16, maximum: UInt16) -> Bool {
+        value <= maximum
+    }
+}
+
+public enum WriteTarget {
+    public static let ew3280uProductID: UInt16 = 0x7954
+
+    public static func matchesEW3280U(vendor: String, productID: UInt16) -> Bool {
+        vendor == "BNQ" && productID == ew3280uProductID
     }
 }
 
 /// Set-VCP and HDR writes live behind an explicit permit. Nothing in the
 /// read-only probe calls this type.
 public enum ArmedStandardWrite {
-    /// Sends a set-VCP for brightness, contrast, or volume to the single service
-    /// whose EDID vendor is BNQ. Callers must already be armed.
-    public static func set(code: UInt8, value: UInt16) throws {
+    /// Writes brightness, contrast, or volume only to an EW3280U, then reads
+    /// the code back. A value above the reported maximum is refused before the write.
+    public static func set(code: UInt8, value: UInt16) throws -> VerifiedWrite {
         guard let symbols = LiveIOAV.symbols() else { throw DDCError.invalid("IOAVService is unavailable") }
         let proxies = ServiceMatching.externalProxies()
         defer { proxies.forEach { IOObjectRelease($0) } }
@@ -513,17 +529,58 @@ public enum ArmedStandardWrite {
                 guard let base = raw.baseAddress else { return -1 }
                 return symbols.read(created, 0x50, 0x00, base, 128)
             }
+            let summary = status == 0 ? EDIDParser.summary(edid) : nil
             Unmanaged<CFTypeRef>.fromOpaque(created).release()
-            guard status == 0, EDIDParser.summary(edid)?.vendor == "BNQ" else { continue }
-            if target != nil { throw DDCError.refused("more than one BNQ answered; nothing was written") }
+            guard let summary, WriteTarget.matchesEW3280U(vendor: summary.vendor, productID: summary.productID) else {
+                continue
+            }
+            if target != nil { throw DDCError.refused("more than one EW3280U answered; nothing was written") }
             target = (proxy, chip)
         }
-        guard let target else { throw DDCError.refused("no BNQ EDID matched; nothing was written") }
+        guard let target else { throw DDCError.refused("no EW3280U EDID matched; nothing was written") }
+        let before = try LiveVCPWriter.read(code: code, service: target.0, chipAddress: target.1)
+        guard VCPWriteCheck.withinMaximum(value: value, maximum: before.maximum) else {
+            throw DDCError.refused("value \(value) is above the reported maximum \(before.maximum); nothing was written")
+        }
         try LiveVCPWriter.set(code: code, value: value, service: target.0, chipAddress: target.1, armed: true)
+        let after = try LiveVCPWriter.read(code: code, service: target.0, chipAddress: target.1)
+        guard after.current == value else {
+            throw DDCError.invalid("readback \(after.current) did not match requested \(value)")
+        }
+        return VerifiedWrite(code: code, requested: value, maximum: after.maximum, readback: after.current)
     }
 }
 
 public enum LiveVCPWriter {
+    public static func read(code: UInt8, service: io_service_t, chipAddress: UInt32) throws -> (current: UInt16, maximum: UInt16) {
+        guard let symbols = LiveIOAV.symbols(), let created = symbols.create(kCFAllocatorDefault, service) else {
+            throw DDCError.invalid("IOAVService is unavailable")
+        }
+        defer { Unmanaged<CFTypeRef>.fromOpaque(created).release() }
+        let packet = DDCPacket.getVCP(code)
+        guard packet.count == 4, packet[1] == 0x01 else { throw DDCError.refused("get packet was not a 4-byte read") }
+        let wrote = packet.withUnsafeBytes { raw -> Int32 in
+            guard let base = raw.baseAddress else { return -1 }
+            return symbols.write(created, chipAddress, 0x51, base, UInt32(packet.count))
+        }
+        guard wrote == 0 else { throw DDCError.i2c(wrote) }
+        usleep(50_000)
+        var buffer = [UInt8](repeating: 0, count: 11)
+        let read = buffer.withUnsafeMutableBytes { raw -> Int32 in
+            guard let base = raw.baseAddress else { return -1 }
+            return symbols.read(created, chipAddress, 0x51, base, 11)
+        }
+        guard read == 0 else { throw DDCError.i2c(read) }
+        switch DDCPacket.decodeGetVCPReply(buffer, expectedCode: code) {
+        case let .value(_, current, maximum):
+            return (current, maximum)
+        case .unsupported:
+            throw DDCError.unsupported
+        case let .invalid(reason):
+            throw DDCError.invalid(reason)
+        }
+    }
+
     public static func set(
         code: UInt8,
         value: UInt16,

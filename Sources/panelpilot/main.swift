@@ -23,35 +23,50 @@ enum PanelPilotCLI {
                 let display = id.flatMap { wanted in displays.first { $0.id == wanted } } ?? DisplaySurvey.preferred(displays)
                 printJSON(display)
             case .capabilities, .probeReadOnly:
-                printJSON(ReadOnlyProbe.run())
+                printJSON(await ReadOnlyProbe.run())
             case let .get(control):
-                let report = ReadOnlyProbe.run()
+                let report = await ReadOnlyProbe.run()
                 printJSON(report.readings.first { $0.semantic == control.rawValue } ?? VCPReading(
                     semantic: control.rawValue, code: String(format: "0x%02X", control.mccs),
                     label: "unverified-until-repeated", outcome: "not-read", type: nil,
                     current: nil, maximum: nil, rawHex: nil, durationMs: 0
                 ))
             case let .set(control, value, _):
-                guard (0...65535).contains(value) else { throw CLIParseError("value is out of range") }
-                try ArmedStandardWrite.set(code: control.mccs, value: UInt16(value))
-                printJSON(WriteAcknowledgement(control: control.rawValue, value: value, verification: "unverified-until-repeated"))
+                guard value >= 0, value <= Int(UInt16.max) else { throw CLIParseError("value is out of range") }
+                let verified = try ArmedStandardWrite.set(code: control.mccs, value: UInt16(value))
+                printJSON(WriteAcknowledgement(
+                    control: control.rawValue,
+                    value: Int(verified.readback),
+                    verification: "single-readback-unverified-until-repeated"
+                ))
             case let .hdrSet(enabled, _):
-                guard let display = DisplaySurvey.preferred(DisplaySurvey.online()), display.isBenQ else {
-                    throw CLIParseError("HDR writes require the connected BenQ.")
+                guard let display = DisplaySurvey.preferred(DisplaySurvey.online()),
+                      display.isBenQ, display.modelID == UInt32(WriteTarget.ew3280uProductID) else {
+                    throw CLIParseError("HDR writes require the connected EW3280U.")
                 }
                 try SkyLightHDRWriter.setEnabled(enabled, displayID: display.id, armed: true)
-                printJSON(WriteAcknowledgement(control: "macos.hdr", value: enabled ? 1 : 0, verification: "unverified-until-repeated"))
+                printJSON(WriteAcknowledgement(control: "macos.hdr", value: enabled ? 1 : 0, verification: "private-readback-unverified-until-repeated"))
             case let .presetApply(id, _):
                 let preset = try preset(id)
-                let engine = PresetEngine(ledger: SessionLedger(directory: ledgerDirectory()), displayKey: "BNQ")
+                let engine = PresetEngine(ledger: SessionLedger(directory: ledgerDirectory()), displayKey: DisplayTarget.ledgerKey)
                 let report = await engine.execute(preset, dryRun: false, armed: true, actuator: LiveActuator())
                 printJSON(report)
             case .restore:
-                printJSON(WriteAcknowledgement(
-                    control: "restore",
-                    value: 0,
-                    verification: "no-session-named; nothing was sent"
-                ))
+                let ledger = SessionLedger(directory: ledgerDirectory())
+                guard let session = ledger.authoritativeSession(displayKey: DisplayTarget.ledgerKey) else {
+                    printJSON(WriteAcknowledgement(control: "restore", value: 0, verification: "no-session; nothing was sent"))
+                    break
+                }
+                let actuator = LiveActuator()
+                let current = await actuator.snapshot(keys: session.entries.map(\.setting))
+                let engine = PresetEngine(ledger: ledger, displayKey: DisplayTarget.ledgerKey)
+                let report = await engine.restore(
+                    sessionID: session.sessionID,
+                    live: { current[$0] },
+                    actuator: actuator,
+                    armed: true
+                )
+                printJSON(report)
             case .presetList:
                 printJSON(try PresetCatalog.bundled().map { PresetListItem(id: $0.id, name: $0.name, summary: $0.summary) })
             case .presetValidate(let id):
@@ -68,7 +83,12 @@ enum PanelPilotCLI {
             case .hdrStatus:
                 let display = DisplaySurvey.preferred(DisplaySurvey.online())
                 let reading = display.map { PublicEDRReader().read(displayID: $0.id) }
-                printJSON(HDRStatus(display: display?.name ?? "none", edr: reading, backend: HDRRouting.backend(armed: false, fallback: false).rawValue))
+                printJSON(HDRStatus(
+                    display: display?.name ?? "none",
+                    edr: reading,
+                    backend: HDRRouting.backend(armed: false, fallback: false).rawValue,
+                    note: "EDR headroom is not the macOS HDR toggle."
+                ))
             case .diagnostics:
                 print(diagnostics())
             }
@@ -130,16 +150,19 @@ private func ledgerDirectory() -> URL {
     return url
 }
 
+enum DisplayTarget {
+    static let ledgerKey = "EW3280U-7954"
+}
+
 struct LiveActuator: SessionActuator {
     func snapshot(keys: [String]) async -> [String: String] {
-        let report = ReadOnlyProbe.run()
+        let report = await ReadOnlyProbe.run()
         let display = DisplaySurvey.preferred(DisplaySurvey.online())
-        let edr = display.map { PublicEDRReader().read(displayID: $0.id) }
         var values: [String: String] = [:]
         for key in keys {
             switch key {
             case "macos.hdr":
-                values[key] = edr?.classification ?? "unknown"
+                values[key] = hdrToggle(for: display)
             case "monitor.brightness":
                 values[key] = report.readings.first { $0.semantic == "brightness" }?.current.map(String.init) ?? "unknown"
             case "monitor.contrast":
@@ -155,18 +178,15 @@ struct LiveActuator: SessionActuator {
         guard armed else { return .refused("not armed") }
         do {
             if setting.key == "macos.hdr", case let .bool(on) = setting.value {
-                guard let display = DisplaySurvey.preferred(DisplaySurvey.online()), display.isBenQ else {
-                    return .failed("no BenQ display")
-                }
+                guard let display = ew3280u() else { return .failed("no EW3280U") }
                 try SkyLightHDRWriter.setEnabled(on, displayID: display.id, armed: true)
-                return .applied(readback: on ? "on" : "off")
+                return .applied(readback: on ? HDRToggleState.on.rawValue : HDRToggleState.off.rawValue)
             }
             if case let .percentRange(min, max) = setting.value, min <= max {
                 let code: UInt8? = setting.key == "monitor.brightness" ? 0x10 : setting.key == "monitor.contrast" ? 0x12 : nil
                 guard let code else { return .skipped("no standard code") }
-                let midpoint = UInt16((min + max) / 2)
-                try ArmedStandardWrite.set(code: code, value: midpoint)
-                return .applied(readback: String(midpoint))
+                let verified = try ArmedStandardWrite.set(code: code, value: UInt16((min + max) / 2))
+                return .applied(readback: String(verified.readback))
             }
             return .skipped("no live mapping")
         } catch {
@@ -176,15 +196,34 @@ struct LiveActuator: SessionActuator {
 
     func restore(setting: String, previous: String, armed: Bool) async -> ActuatorResult {
         guard armed else { return .refused("not armed") }
-        let settingValue: PresetSetting
         if setting == "macos.hdr" {
-            settingValue = PresetSetting(key: setting, requirement: .required, value: .bool(previous == "on"))
-        } else if let number = Int(previous) {
-            settingValue = PresetSetting(key: setting, requirement: .required, value: .percentRange(min: number, max: number))
-        } else {
-            return .failed("cannot restore \(setting)")
+            guard let enabled = HDRRestore.intendedEnabled(previous: previous) else {
+                return .failed("HDR value \(previous) is not on or off. Nothing was sent.")
+            }
+            return await apply(setting: PresetSetting(key: setting, requirement: .required, value: .bool(enabled)), armed: true)
         }
-        return await apply(setting: settingValue, armed: true)
+        guard let number = Int(previous) else {
+            return .failed("cannot restore \(setting) from \(previous)")
+        }
+        return await apply(
+            setting: PresetSetting(key: setting, requirement: .required, value: .percentRange(min: number, max: number)),
+            armed: true
+        )
+    }
+
+    private func ew3280u() -> DisplaySnapshot? {
+        guard let display = DisplaySurvey.preferred(DisplaySurvey.online()),
+              display.isBenQ, display.modelID == UInt32(WriteTarget.ew3280uProductID) else { return nil }
+        return display
+    }
+
+    /// Private toggle read when the symbol exists. EDR headroom is never stored here.
+    private func hdrToggle(for display: DisplaySnapshot?) -> String {
+        guard let display = display, display.isBenQ, display.modelID == UInt32(WriteTarget.ew3280uProductID),
+              let enabled = try? SkyLightHDRWriter.isEnabled(displayID: display.id) else {
+            return HDRToggleState.unknown.rawValue
+        }
+        return enabled ? HDRToggleState.on.rawValue : HDRToggleState.off.rawValue
     }
 }
 
@@ -218,6 +257,7 @@ private struct HDRStatus: Codable {
     var display: String
     var edr: EDRReading?
     var backend: String
+    var note: String
 }
 
 private struct HostDocument: Codable {

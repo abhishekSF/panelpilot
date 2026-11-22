@@ -130,28 +130,24 @@ public struct PresetEngine {
                 detail: outcome.detail
             ))
             if case let .applied(readback) = outcome.result {
-                applied.append((setting, readback))
-                try? ledger.markApplied(sessionID: session.sessionID, setting: setting.key, after: readback)
-            }
-            if outcome.result.failed && setting.requirement == .required {
-                phases.append("rollingBack")
-                var rollbackFailed = false
-                for (previous, _) in applied.reversed() {
-                    let prior = before[previous.key] ?? "unknown"
-                    let restored = await actuator.restore(setting: previous.key, previous: prior, armed: armed)
-                    if case .failed = restored {
-                        rollbackFailed = true
-                        steps.append(StepReport(setting: previous.key, requirement: "required", outcome: "rollbackFailed", detail: "Best-effort rollback did not land."))
-                    } else {
-                        steps.append(StepReport(setting: previous.key, requirement: "required", outcome: "rolledBack", detail: "Restored the snapshotted value."))
-                    }
+                do {
+                    try ledger.markApplied(sessionID: session.sessionID, setting: setting.key, after: readback)
+                    applied.append((setting, readback))
+                } catch {
+                    steps.append(StepReport(
+                        setting: setting.key, requirement: setting.requirement.rawValue,
+                        outcome: "failed", detail: "Ledger did not record the write: \(error)"
+                    ))
+                    return await finishRollback(
+                        preset: preset, session: session, applied: applied + [(setting, readback)],
+                        before: before, armed: armed, actuator: actuator, phases: &phases, steps: &steps
+                    )
                 }
-                let final = rollbackFailed ? "failed" : "rolledBack"
-                phases.append(final)
-                try? ledger.close(sessionID: session.sessionID, phase: final)
-                return ExecutionReport(
-                    presetID: preset.id, dryRun: false, phases: phases, outcome: final,
-                    steps: steps, sessionID: session.sessionID.uuidString
+            }
+            if setting.requirement == .required && outcome.name != "applied" {
+                return await finishRollback(
+                    preset: preset, session: session, applied: applied,
+                    before: before, armed: armed, actuator: actuator, phases: &phases, steps: &steps
                 )
             }
         }
@@ -169,27 +165,69 @@ public struct PresetEngine {
             }
         }
         if mismatch {
-            phases.append("rollingBack")
-            for (setting, _) in applied.reversed() {
-                _ = await actuator.restore(setting: setting.key, previous: before[setting.key] ?? "unknown", armed: armed)
-                steps.append(StepReport(setting: setting.key, requirement: setting.requirement.rawValue, outcome: "rolledBack", detail: "Readback mismatch."))
-            }
-            phases.append("rolledBack")
-            try? ledger.close(sessionID: session.sessionID, phase: "rolledBack")
-            return ExecutionReport(
-                presetID: preset.id, dryRun: false, phases: phases, outcome: "rolledBack",
-                steps: steps, sessionID: session.sessionID.uuidString
+            return await finishRollback(
+                preset: preset, session: session, applied: applied,
+                before: before, armed: armed, actuator: actuator, phases: &phases, steps: &steps
             )
         }
 
         let skipped = steps.contains { $0.outcome == "skipped" || $0.outcome == "refused" }
         let outcome = skipped ? "partialSuccess" : "complete"
         phases.append(outcome)
-        try? ledger.close(sessionID: session.sessionID, phase: outcome)
+        if !close(session, phase: outcome, steps: &steps) {
+            return ExecutionReport(
+                presetID: preset.id, dryRun: false, phases: phases + ["failed"], outcome: "failed",
+                steps: steps, sessionID: session.sessionID.uuidString
+            )
+        }
         return ExecutionReport(
             presetID: preset.id, dryRun: false, phases: phases, outcome: outcome,
             steps: steps, sessionID: session.sessionID.uuidString
         )
+    }
+
+    private func finishRollback(
+        preset: Preset,
+        session: SessionRecord,
+        applied: [(PresetSetting, String)],
+        before: [String: String],
+        armed: Bool,
+        actuator: any SessionActuator,
+        phases: inout [String],
+        steps: inout [StepReport]
+    ) async -> ExecutionReport {
+        var rollbackFailed = false
+        if !applied.isEmpty {
+            phases.append("rollingBack")
+            for (setting, _) in applied.reversed() {
+                let prior = before[setting.key] ?? "unknown"
+                let restored = await actuator.restore(setting: setting.key, previous: prior, armed: armed)
+                if case .applied = restored {
+                    steps.append(StepReport(setting: setting.key, requirement: setting.requirement.rawValue, outcome: "rolledBack", detail: "Restored the snapshotted value."))
+                } else {
+                    rollbackFailed = true
+                    steps.append(StepReport(setting: setting.key, requirement: setting.requirement.rawValue, outcome: "rollbackFailed", detail: "Best-effort rollback did not land."))
+                }
+            }
+        }
+        let final = rollbackFailed || applied.isEmpty ? "failed" : "rolledBack"
+        phases.append(final)
+        _ = close(session, phase: final == "failed" ? "rollbackFailed" : "rolledBack", steps: &steps)
+        return ExecutionReport(
+            presetID: preset.id, dryRun: false, phases: phases, outcome: final,
+            steps: steps, sessionID: session.sessionID.uuidString
+        )
+    }
+
+    @discardableResult
+    private func close(_ session: SessionRecord, phase: String, steps: inout [StepReport]) -> Bool {
+        do {
+            try ledger.close(sessionID: session.sessionID, phase: phase)
+            return true
+        } catch {
+            steps.append(StepReport(setting: "ledger", requirement: "required", outcome: "failed", detail: "Could not record session phase \(phase): \(error)"))
+            return false
+        }
     }
 
     public func restore(sessionID: UUID, live: (String) -> String?, actuator: any SessionActuator, armed: Bool) async -> ExecutionReport {
@@ -204,13 +242,38 @@ public struct PresetEngine {
                 )
             }
             var steps: [StepReport] = []
+            var landed = 0
+            var missed = 0
             for entry in entries.reversed() {
                 let result = await actuator.restore(setting: entry.setting, previous: entry.before, armed: true)
-                steps.append(StepReport(setting: entry.setting, requirement: "required", outcome: result.name, detail: "Restore \(entry.before)."))
+                if case .applied = result {
+                    landed += 1
+                    steps.append(StepReport(setting: entry.setting, requirement: "required", outcome: "applied", detail: "Restored \(entry.before)."))
+                } else {
+                    missed += 1
+                    steps.append(StepReport(setting: entry.setting, requirement: "required", outcome: "rollbackFailed", detail: "Did not restore \(entry.before)."))
+                }
             }
-            try? ledger.close(sessionID: sessionID, phase: "restored")
-            _ = try? ledger.noteUserChange(displayKey: displayKey)
-            return ExecutionReport(presetID: "restore", dryRun: false, phases: ["apply", "complete"], outcome: "complete", steps: steps, sessionID: sessionID.uuidString)
+            if missed == 0 {
+                guard let session = ledger.session(sessionID) else {
+                    return ExecutionReport(presetID: "restore", dryRun: false, phases: ["apply", "failed"], outcome: "failed", steps: steps, sessionID: sessionID.uuidString)
+                }
+                if !close(session, phase: "restored", steps: &steps) {
+                    return ExecutionReport(presetID: "restore", dryRun: false, phases: ["apply", "failed"], outcome: "failed", steps: steps, sessionID: sessionID.uuidString)
+                }
+                do {
+                    _ = try ledger.noteUserChange(displayKey: displayKey)
+                } catch {
+                    steps.append(StepReport(setting: "ledger", requirement: "required", outcome: "failed", detail: "Restored, but the generation was not advanced: \(error)"))
+                    return ExecutionReport(presetID: "restore", dryRun: false, phases: ["apply", "failed"], outcome: "failed", steps: steps, sessionID: sessionID.uuidString)
+                }
+                return ExecutionReport(presetID: "restore", dryRun: false, phases: ["apply", "complete"], outcome: "complete", steps: steps, sessionID: sessionID.uuidString)
+            }
+            let outcome = landed == 0 ? "failed" : "partialSuccess"
+            if let session = ledger.session(sessionID) {
+                _ = close(session, phase: "rollbackFailed", steps: &steps)
+            }
+            return ExecutionReport(presetID: "restore", dryRun: false, phases: ["apply", outcome], outcome: outcome, steps: steps, sessionID: sessionID.uuidString)
         case let .stale(reason), let .incomplete(reason):
             return ExecutionReport(
                 presetID: "restore", dryRun: true, phases: ["validate"], outcome: "stale",
@@ -239,7 +302,10 @@ public struct PresetEngine {
         case let .applied(readback):
             return RatedResult(result: .applied(readback: readback), name: "applied", detail: "Applied \(readback).")
         case let .skipped(reason):
-            return RatedResult(result: .skipped(reason), name: setting.requirement == .required ? "failed" : "skipped", detail: reason)
+            if setting.requirement == .required {
+                return RatedResult(result: .failed(reason), name: "failed", detail: reason)
+            }
+            return RatedResult(result: .skipped(reason), name: "skipped", detail: reason)
         case let .failed(reason):
             return RatedResult(result: .failed(reason), name: "failed", detail: reason)
         case let .refused(reason):

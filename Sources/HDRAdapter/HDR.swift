@@ -17,6 +17,27 @@ public struct EDRReading: Codable, Equatable, Sendable {
     }
 }
 
+/// The only values a session may store for the macOS HDR toggle.
+/// EDR headroom (`extendedRangeActive`, `edrCapable`, `sdrHeadroom`) is a
+/// separate public observation and must not be written back as on or off.
+public enum HDRToggleState: String, Codable, Equatable, Sendable {
+    case on
+    case off
+    case unknown
+}
+
+public enum HDRRestore {
+    /// Returns the toggle to write back. Any other ledger string, including an
+    /// EDR classification, returns nil so restoration does not turn HDR off.
+    public static func intendedEnabled(previous: String) -> Bool? {
+        switch HDRToggleState(rawValue: previous) {
+        case .on: return true
+        case .off: return false
+        case .unknown, .none: return nil
+        }
+    }
+}
+
 public enum HDRError: Error, Equatable {
     case refused
     case unavailable(String)
@@ -83,6 +104,17 @@ public struct PublicEDRReader: HDRControlling {
 /// Private SkyLight write. Symbol names follow the MIT iina-auto-hdr approach;
 /// the body is ours. Tests must not call `setEnabled`.
 public enum SkyLightHDRWriter {
+    public static func isEnabled(displayID: CGDirectDisplayID) throws -> Bool {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
+            throw HDRError.unavailable("SkyLight")
+        }
+        guard let symbol = dlsym(handle, "SLSDisplayIsHDRModeEnabled") else {
+            throw HDRError.unavailable("SLSDisplayIsHDRModeEnabled")
+        }
+        typealias ReadFn = @convention(c) (CGDirectDisplayID) -> Bool
+        return unsafeBitCast(symbol, to: ReadFn.self)(displayID)
+    }
+
     public static func setEnabled(_ enabled: Bool, displayID: CGDirectDisplayID, armed: Bool) throws {
         try LiveWriteGate.authorize(armed)
         guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
@@ -95,6 +127,10 @@ public enum SkyLightHDRWriter {
         let function = unsafeBitCast(symbol, to: SetFn.self)
         let status = function(displayID, enabled)
         if status != 0 { throw HDRError.failed(status) }
+        let readback = try isEnabled(displayID: displayID)
+        if readback != enabled {
+            throw HDRError.unavailable("HDR readback was \(readback) after requesting \(enabled)")
+        }
     }
 }
 

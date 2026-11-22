@@ -135,6 +135,13 @@ public final class SessionLedger: @unchecked Sendable {
         return head.generation
     }
 
+    public func authoritativeSession(displayKey: String) -> SessionRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let id = loadHead(displayKey).authoritativeSessionID else { return nil }
+        return loadSession(id)
+    }
+
     public func session(_ id: UUID) -> SessionRecord? {
         lock.lock()
         defer { lock.unlock() }

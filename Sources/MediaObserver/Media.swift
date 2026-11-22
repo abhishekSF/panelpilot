@@ -94,11 +94,14 @@ public enum IPCPolicy {
 public final class MPVIPCClient: @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
+    private var nextRequestID = 1
 
-    public init(path: String) throws {
+    public init(path: String, readTimeout: TimeInterval = 2) throws {
         guard path.utf8.count < 100 else { throw MediaError.pathTooLong }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw MediaError.socket(errno) }
+        var timeout = timeval(tv_sec: Int(readTimeout), tv_usec: suseconds_t((readTimeout - floor(readTimeout)) * 1_000_000))
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         let address = unixAddress(path)
         let bound = withUnsafePointer(to: address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddr in
@@ -116,14 +119,23 @@ public final class MPVIPCClient: @unchecked Sendable {
 
     public func request(_ command: [String]) throws -> Data {
         try IPCPolicy.validate(command)
-        let object: [String: Any] = ["command": command]
+        lock.lock()
+        let requestID = nextRequestID
+        nextRequestID += 1
+        lock.unlock()
+        let object: [String: Any] = ["command": command, "request_id": requestID]
         let body = try JSONSerialization.data(withJSONObject: object)
         var line = body
         line.append(0x0A)
         lock.lock()
         defer { lock.unlock() }
         try writeAll(line)
-        return try readLine()
+        let response = try readLine()
+        if let json = try JSONSerialization.jsonObject(with: response) as? [String: Any],
+           let returned = json["request_id"] as? Int, returned != requestID {
+            throw MediaError.malformed
+        }
+        return response
     }
 
     public func videoParams() throws -> [String: Any]? {

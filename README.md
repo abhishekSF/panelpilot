@@ -29,9 +29,9 @@ Writes, preset apply, and `hdr on` / `hdr off` refuse unless the command include
 --i-understand-this-changes-the-display
 ```
 
-Without that flag the process exits 2 and sends nothing. `preset dry-run` is the default way to see a plan. Restore does not invent a session, so it cannot write an old value over a newer change.
+Without that flag the process exits 2 and sends nothing. `preset dry-run` is the default way to see a plan. Restore does not invent a session, so it cannot write an old value over a newer change. It also refuses a saved HDR value that is not exactly `on` or `off`, so an EDR headroom label cannot be played back as “turn HDR off”.
 
-The live write path, when the flag is present, still only targets a service whose EDID vendor is BNQ, and only for `0x10`, `0x12`, and `0x62`. Do not point it at a display you have not identified.
+An armed brightness, contrast, or volume write is sent only to an EW3280U (`BNQ`, product `0x7954`), only when the value is within the maximum just read from that code, and only acknowledged when a following read matches. One matching readback is still not a repeated hardware verification. If rollback does not land, the session stays on disk as `rollbackFailed` instead of being reported as restored.
 
 ## Build
 

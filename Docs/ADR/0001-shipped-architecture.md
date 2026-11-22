@@ -12,7 +12,7 @@ Standard codes used as expected controls are only brightness `0x10`, contrast `0
 
 Presets are desired states for Cinema HDR, Cinema SDR, Cinema HDRi, Productivity, Night, and Reading. They carry required and optional settings and the policies skip-and-report and best-effort rollback. They do not contain VCP codes. The executor walks discover, snapshot, validate, plan, apply, verify, then complete, partial success, or rollback.
 
-Before an armed apply, the ledger writes a session whose generation is the new head for that display. A later user change advances the generation and clears the authoritative session. Restore runs only when the session is still the head and each live value still equals the recorded after-value. Otherwise it does nothing.
+Before an armed apply, the ledger writes a session whose generation is the new head for that display. A later user change advances the generation and clears the authoritative session. Restore runs only when the session is still the head and each live value still equals the recorded after-value. Otherwise it does nothing. A required step that is skipped or refused fails the preset. Rollback counts as success only when the actuator reports the previous value applied. A failed rollback leaves the session phase `rollbackFailed` so a later recovery can still see it. The macOS HDR toggle is stored only as `on`, `off`, or `unknown`. Public EDR headroom is not that toggle.
 
 ## HDR and media
 

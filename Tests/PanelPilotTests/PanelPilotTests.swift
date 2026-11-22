@@ -240,8 +240,57 @@ final class PresetTests: XCTestCase {
         let actuator = ScriptedActuator()
         let engine = PresetEngine(ledger: SessionLedger(directory: temporaryDirectory()), displayKey: "bench")
         let report = await engine.execute(preset, dryRun: false, armed: false, actuator: actuator)
-        XCTAssertEqual(report.outcome, "rolledBack")
+        XCTAssertEqual(report.outcome, "failed")
         XCTAssertTrue(actuator.calls.isEmpty)
+    }
+
+    func testRequiredSkipDoesNotReportComplete() async throws {
+        let preset = Preset(
+            id: "required-wish",
+            name: "Required wish",
+            summary: "Test",
+            settings: [PresetSetting(key: "monitor.pictureMode", requirement: .required, value: .semantic("standard"))],
+            policy: PresetPolicy(unsupported: "skipAndReport", requiredFailure: "rollback")
+        )
+        let actuator = ScriptedActuator()
+        let report = await PresetEngine(ledger: SessionLedger(directory: temporaryDirectory()), displayKey: "bench")
+            .execute(preset, dryRun: false, armed: true, actuator: actuator)
+        XCTAssertEqual(report.outcome, "failed")
+        XCTAssertNotEqual(report.outcome, "complete")
+        XCTAssertTrue(actuator.calls.isEmpty)
+    }
+
+    func testReadbackMismatchDoesNotClaimRollbackWhenRestoreFails() async throws {
+        let directory = temporaryDirectory()
+        let ledger = SessionLedger(directory: directory)
+        let preset = try XCTUnwrap(PresetCatalog.bundled().first { $0.id == "cinema-sdr" })
+        let actuator = ScriptedActuator()
+        actuator.reportReadback = "on"
+        actuator.snapshotValue = "different"
+        actuator.fail.insert("restore-macos.hdr")
+        let report = await PresetEngine(ledger: ledger, displayKey: "bench")
+            .execute(preset, dryRun: false, armed: true, actuator: actuator)
+        XCTAssertEqual(report.outcome, "failed")
+        XCTAssertTrue(report.steps.contains { $0.outcome == "rollbackFailed" })
+        XCTAssertEqual(ledger.authoritativeSession(displayKey: "bench")?.phase, "rollbackFailed")
+    }
+
+    func testLedgerFailureIsNotReportedAsSuccess() async throws {
+        let directory = temporaryDirectory()
+        let ledger = SessionLedger(directory: directory)
+        let preset = try XCTUnwrap(PresetCatalog.bundled().first { $0.id == "cinema-hdr" })
+        let actuator = ScriptedActuator()
+        actuator.onApply = {
+            let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+            for file in files where file.lastPathComponent.hasPrefix("session-") {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+        let report = await PresetEngine(ledger: ledger, displayKey: "bench")
+            .execute(preset, dryRun: false, armed: true, actuator: actuator)
+        XCTAssertNotEqual(report.outcome, "complete")
+        XCTAssertNotEqual(report.outcome, "partialSuccess")
+        XCTAssertTrue(report.steps.contains { $0.detail.contains("Ledger did not record") })
     }
 }
 
@@ -347,6 +396,34 @@ final class MediaAndSafetyTests: XCTestCase {
         XCTAssertThrowsError(try PublicEDRReader().setEnabled(true, displayID: 1, armed: true))
         let reading = PublicEDRReader().read(displayID: CGMainDisplayID())
         XCTAssertTrue(["unavailable", "sdrHeadroom", "edrCapable", "extendedRangeActive"].contains(reading.classification))
+        XCTAssertNil(HDRRestore.intendedEnabled(previous: reading.classification))
+        XCTAssertNil(HDRRestore.intendedEnabled(previous: "unknown"))
+        XCTAssertNil(HDRRestore.intendedEnabled(previous: "extendedRangeActive"))
+        XCTAssertEqual(HDRRestore.intendedEnabled(previous: "on"), true)
+        XCTAssertEqual(HDRRestore.intendedEnabled(previous: "off"), false)
+        XCTAssertFalse(VCPWriteCheck.withinMaximum(value: 51, maximum: 50))
+        XCTAssertTrue(VCPWriteCheck.withinMaximum(value: 50, maximum: 50))
+        XCTAssertTrue(WriteTarget.matchesEW3280U(vendor: "BNQ", productID: 0x7954))
+        XCTAssertFalse(WriteTarget.matchesEW3280U(vendor: "BNQ", productID: 0x0001))
+        XCTAssertFalse(WriteTarget.matchesEW3280U(vendor: "GSM", productID: 0x7954))
+    }
+
+    func testIPCRejectsMismatchedRequestIDAndTimesOut() throws {
+        let mismatch = "/tmp/panelpilot-mismatch-\(getpid()).sock"
+        unlink(mismatch)
+        let server = try ReplyFixture(path: mismatch, body: "{\"request_id\":99,\"error\":\"success\"}\n")
+        let client = try MPVIPCClient(path: mismatch, readTimeout: 1)
+        XCTAssertThrowsError(try client.videoParams())
+        server.stop()
+        unlink(mismatch)
+
+        let silent = "/tmp/panelpilot-silent-\(getpid()).sock"
+        unlink(silent)
+        let hung = try ReplyFixture(path: silent, body: nil)
+        let impatient = try MPVIPCClient(path: silent, readTimeout: 0.2)
+        XCTAssertThrowsError(try impatient.videoParams())
+        hung.stop()
+        unlink(silent)
     }
 
     func testParserDefaultsToDryCommands() throws {
@@ -366,6 +443,7 @@ private final class ScriptedActuator: SessionActuator, @unchecked Sendable {
     var values: [String: String] = [:]
     var reportReadback: String?
     var snapshotValue: String?
+    var onApply: (() -> Void)?
 
     func snapshot(keys: [String]) async -> [String: String] {
         Dictionary(uniqueKeysWithValues: keys.map { key in
@@ -375,6 +453,7 @@ private final class ScriptedActuator: SessionActuator, @unchecked Sendable {
 
     func apply(setting: PresetSetting, armed: Bool) async -> ActuatorResult {
         calls.append("apply \(setting.key)")
+        onApply?()
         if fail.contains(setting.key) { return .failed("scripted failure") }
         let readback = reportReadback ?? "applied"
         if snapshotValue == nil { values[setting.key] = readback }
@@ -386,6 +465,49 @@ private final class ScriptedActuator: SessionActuator, @unchecked Sendable {
         if fail.contains("restore-\(setting)") { return .failed("rollback failed") }
         values[setting] = previous
         return .applied(readback: previous)
+    }
+}
+
+private final class ReplyFixture {
+    private let fd: Int32
+    private let thread: Thread
+
+    init(path: String, body: String?) throws {
+        unlink(path)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw MediaError.socket(errno) }
+        let address = unixAddress(path)
+        let bound = withUnsafePointer(to: address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 1) == 0 else {
+            Darwin.close(fd)
+            throw MediaError.socket(errno)
+        }
+        self.fd = fd
+        let thread = Thread {
+            let client = Darwin.accept(fd, nil, nil)
+            guard client >= 0 else { return }
+            var buffer = [UInt8](repeating: 0, count: 512)
+            _ = Darwin.read(client, &buffer, buffer.count)
+            if let body {
+                _ = body.withCString { Darwin.write(client, $0, strlen($0)) }
+                Darwin.close(client)
+            } else {
+                Thread.sleep(forTimeInterval: 2)
+                Darwin.close(client)
+            }
+        }
+        thread.start()
+        self.thread = thread
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+
+    func stop() {
+        Darwin.close(fd)
+        thread.cancel()
     }
 }
 
