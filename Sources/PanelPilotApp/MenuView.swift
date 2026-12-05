@@ -30,7 +30,9 @@ struct MenuView: View {
                     Text(model.activePresetName)
                         .font(.system(size: 13, weight: .medium))
                 }
-                Text(model.presetNote)
+                Text(model.activePresetID == nil
+                     ? "Choose a preset to preview it. Nothing is sent until you apply."
+                     : model.presetNote)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -65,11 +67,6 @@ struct MenuView: View {
                                 .font(.system(size: 13))
                                 .foregroundStyle(.primary)
                             Spacer(minLength: 8)
-                            if model.activePresetID == preset.id {
-                                Text("Preview")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(InstrumentColor.amber)
-                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -77,25 +74,33 @@ struct MenuView: View {
                     .buttonStyle(.plain)
                     .focusable()
                     .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: [.command])
-                    .accessibilityLabel("\(preset.name), dry run")
-                    .accessibilityHint("Previews the preset and does not change the display.")
+                    .accessibilityLabel("\(preset.name), preview")
+                    .accessibilityHint("Previews the preset. The display is not changed.")
                     .accessibilityAddTraits(model.activePresetID == preset.id ? .isSelected : [])
+                }
+                if let name = model.activePresetName == "None" ? nil : model.activePresetName, model.activePresetID != nil {
+                    Button("Apply \(name)") { model.confirmPreset() }
+                        .font(.system(size: 13))
+                        .keyboardShortcut(.return, modifiers: [.command])
+                        .help("This changes the EW3280U.")
+                        .accessibilityHint("Applies the previewed preset and changes the monitor.")
                 }
             }
 
             sectionRule
 
             VStack(alignment: .leading, spacing: 6) {
-                Button("Restore") {}
-                    .disabled(true)
-                    .keyboardShortcut("0", modifiers: [.command])
-                    .help("No verified session. Restore stays off so a stale session cannot overwrite a newer change.")
-                    .accessibilityHint("Unavailable. PanelPilot has not recorded a verified session.")
+                Button("Restore") { model.restore() }
+                    .font(.system(size: 13, weight: .medium))
+                    .keyboardShortcut("r", modifiers: [.command])
+                    .focusable()
+                    .help("Restores the last session this app changed, in one step.")
+                    .accessibilityHint("Restores the last PanelPilot session.")
                 Button("Diagnostics") { model.openSettings() }
+                    .font(.system(size: 13))
                     .keyboardShortcut(",", modifiers: [.command])
                     .accessibilityHint("Opens settings and the capability report.")
             }
-            .font(.system(size: 13))
         }
         .padding(14)
         .frame(width: 308)
@@ -110,9 +115,13 @@ struct MenuView: View {
 struct ControlRow: View {
     @ObservedObject var model: AppModel
     let control: MenuControlState
+    @FocusState private var focused: Bool
+    @State private var value: Double = 0
+    @State private var editing = false
+    @State private var sawFocus = false
 
     var body: some View {
-        let upper = Double(max(control.maximum ?? 1, 1))
+        let upper = SliderTracking.upperBound(maximum: control.maximum)
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(control.name)
@@ -123,32 +132,61 @@ struct ControlRow: View {
                     .foregroundStyle(.secondary)
             }
             Slider(
-                value: Binding(
-                    get: { model.drafts[control.id] ?? Double(control.current ?? 0) },
-                    set: { model.setDraft(control.id, $0) }
-                ),
+                value: $value,
                 in: 0...upper,
                 step: 1,
-                onEditingChanged: { editing in
-                    if !editing { model.commit(control.id) }
+                onEditingChanged: { active in
+                    editing = active
+                    if !active { finishDrag() }
                 }
             )
             .disabled(!control.adjustable)
             .controlSize(.small)
-            Text(control.adjustable ? control.statusText : control.detail)
+            Text(control.adjustable ? "\(Int(upper)) max" : control.detail)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
         }
-        .accessibilityElement(children: .ignore)
+        .focusable(control.adjustable)
+        .focused($focused)
+        .onAppear { adoptReading() }
+        .onChange(of: control.current) { _, _ in adoptReading() }
+        .onChange(of: focused) { _, isFocused in
+            if isFocused {
+                sawFocus = true
+            } else if sawFocus {
+                finishDrag()
+            }
+        }
+        .onKeyPress(.leftArrow) { nudge(-1); return .handled }
+        .onKeyPress(.rightArrow) { nudge(1); return .handled }
+        .onKeyPress(.return) { finishDrag(); return .handled }
+        .accessibilityElement(children: .combine)
         .accessibilityLabel(control.name)
-        .accessibilityValue(control.adjustable ? "\(readout) of \(control.maximum ?? 0). \(control.detail)" : control.detail)
+        .accessibilityValue(control.adjustable ? "\(readout) of \(Int(upper))" : control.detail)
+        .accessibilityHint(control.adjustable ? "Arrow keys change the preview. Return writes it to the monitor." : control.detail)
     }
 
     private var readout: String {
-        if let shown = model.drafts[control.id] ?? control.current.map(Double.init) {
-            return "\(Int(shown.rounded()))"
-        }
-        return "—"
+        guard control.current != nil || editing else { return "—" }
+        return "\(Int(SliderTracking.displayed(editing: editing, drag: value, reading: control.current).rounded()))"
+    }
+
+    private func adoptReading() {
+        guard !editing, let current = control.current else { return }
+        value = Double(current)
+    }
+
+    private func nudge(_ delta: Int) {
+        guard control.adjustable else { return }
+        editing = true
+        let upper = SliderTracking.upperBound(maximum: control.maximum)
+        value = min(upper, max(0, value + Double(delta)))
+    }
+
+    private func finishDrag() {
+        editing = false
+        guard control.adjustable else { return }
+        model.commitSlider(control.id, Int(value.rounded()))
     }
 }

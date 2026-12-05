@@ -168,18 +168,42 @@ public enum MenuReadout {
         )
     }
 
-    public static func statusLine(vendor: String, edr: String, controls: [MenuControlState]) -> String {
-        let readable = controls.filter(\.adjustable)
-        if !readable.isEmpty {
-            let numbers = readable.map { "\($0.name) \($0.current ?? 0)" }.joined(separator: ", ")
-            let failures = controls.filter { $0.statusText == "Read failed" }.map { "\($0.name) failed" }
-            let suffix = failures.isEmpty ? "" : " · " + failures.joined(separator: ", ")
-            return "\(vendor) · \(edr) · \(numbers)\(suffix)"
+    public static let ledgerKey = "EW3280U-7954"
+
+    /// Names the monitor and the last read or write. A control that just read is not called unverified.
+    public static func statusLine(monitor: String, controls: [MenuControlState], notice: String? = nil) -> String {
+        if let notice, !notice.isEmpty {
+            return "\(monitor) · \(notice)"
         }
         if let failure = controls.first(where: { $0.statusText == "Read failed" }) {
-            return "\(vendor) · \(edr) · \(failure.name): \(failure.detail)"
+            return "\(monitor) · \(failure.name) read failed"
         }
-        return "\(vendor) · \(edr) · DDC unread"
+        if controls.contains(where: \.adjustable) {
+            return "\(monitor) · Read succeeded"
+        }
+        return "\(monitor) · No reading"
+    }
+}
+
+public enum SliderTracking {
+    /// Volume’s maximum is 50. The track uses that maximum, not 100.
+    public static func upperBound(maximum: Int?) -> Double {
+        guard let maximum, maximum > 0 else { return 1 }
+        return Double(maximum)
+    }
+
+    /// During a drag the thumb shows the drag. Otherwise it sits on the value just read.
+    public static func displayed(editing: Bool, drag: Double, reading: Int?) -> Double {
+        if editing { return drag }
+        if let reading { return Double(reading) }
+        return drag
+    }
+
+    /// One write, and only when the gesture has ended on a different value.
+    public static func commitValue(requested: Int, current: Int?, maximum: Int) -> Int? {
+        let clamped = min(maximum, max(0, requested))
+        guard clamped != current else { return nil }
+        return clamped
     }
 }
 

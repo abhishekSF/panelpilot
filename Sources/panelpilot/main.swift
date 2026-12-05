@@ -151,7 +151,7 @@ private func ledgerDirectory() -> URL {
 }
 
 enum DisplayTarget {
-    static let ledgerKey = "EW3280U-7954"
+    static let ledgerKey = MenuReadout.ledgerKey
 }
 
 struct LiveActuator: SessionActuator {

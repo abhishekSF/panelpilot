@@ -1,6 +1,7 @@
 import AppKit
 import DDCTransport
 import Foundation
+import HDRAdapter
 import MediaObserver
 import PanelPilotCore
 import PresetEngine
@@ -10,8 +11,8 @@ final class AppModel: ObservableObject {
     @Published var displays: [DisplaySnapshot] = []
     @Published var focus: DisplaySnapshot?
     @Published var controls: [MenuControlState] = []
-    @Published var drafts: [String: Double] = [:]
     @Published var writeNote = "Releasing a slider changes the EW3280U."
+    private var writesInFlight: Set<String> = []
     @Published var presets: [Preset] = []
     @Published var activePresetID: String?
     @Published var activePresetName = "None"
@@ -28,21 +29,18 @@ final class AppModel: ObservableObject {
         displays = DisplaySurvey.online()
         focus = DisplaySurvey.preferred(displays)
         presets = (try? PresetCatalog.bundled()) ?? []
-        let edr = Self.edrText(focus)
+        let monitor = focus?.name ?? "No display"
         let target = focus.map { MenuReadout.isEW3280U(vendorCode: $0.vendorCode, modelID: $0.modelID) } ?? false
-        if target {
-            statusLine = "\(focus?.vendorCode ?? "BNQ") · \(edr) · Reading DDC…"
-            controls = MenuReadout.sliderIDs.map { id in
-                MenuReadout.control(id: id, name: Self.controlName(id), isTarget: true, outcome: nil, current: nil, maximum: nil, error: nil)
-            }
-        } else {
+        if !target {
             controls = MenuReadout.sliderIDs.map { id in
                 MenuReadout.control(id: id, name: Self.controlName(id), isTarget: false, outcome: nil, current: nil, maximum: nil, error: nil)
             }
-            statusLine = Self.idleStatus(focus, edr: edr)
+            statusLine = focus == nil ? "No display" : "\(monitor) · Not the EW3280U"
+        } else if !controls.contains(where: \.adjustable) {
+            statusLine = "\(monitor) · Reading…"
         }
         diagnosticsJSON = Self.diagnostics(displays: displays, focus: focus, controls: controls, presets: presets)
-        Task { await loadReadings() }
+        if target { Task { await loadReadings() } }
         let sockets = MediaDiscovery.candidates(
             iinaSocket: MediaDiscovery.preferredDirectory.appendingPathComponent("iina.sock").path,
             mpvSocket: MediaDiscovery.preferredDirectory.appendingPathComponent("mpv.sock").path
@@ -57,12 +55,11 @@ final class AppModel: ObservableObject {
     func loadReadings() async {
         guard let focus, MenuReadout.isEW3280U(vendorCode: focus.vendorCode, modelID: focus.modelID) else { return }
         let report = await ReadOnlyProbe.run(includeCapabilities: false)
-        let edr = Self.edrText(focus)
         var next: [MenuControlState] = []
         for id in MenuReadout.sliderIDs {
             let reading = report.readings.first { $0.semantic == id }
             let error = report.errors.first { $0.hasPrefix(id) }
-            let state = MenuReadout.control(
+            next.append(MenuReadout.control(
                 id: id,
                 name: Self.controlName(id),
                 isTarget: true,
@@ -70,55 +67,83 @@ final class AppModel: ObservableObject {
                 current: reading?.current,
                 maximum: reading?.maximum,
                 error: reading?.outcome == "read" ? nil : (error ?? "No DDC reply")
-            )
-            next.append(state)
-            if drafts[id] == nil, let current = state.current {
-                setDraft(id, Double(current))
-            }
+            ))
         }
         controls = next
-        statusLine = MenuReadout.statusLine(vendor: focus.vendorCode, edr: edr, controls: next)
-        if next.contains(where: \.adjustable) {
-            writeNote = "Releasing a slider changes the EW3280U."
-        } else if let failure = next.first(where: { $0.statusText == "Read failed" }) {
-            writeNote = failure.detail
-        }
+        statusLine = MenuReadout.statusLine(monitor: focus.name, controls: next)
+        writeNote = next.contains(where: \.adjustable)
+            ? "Dragging previews the number. Releasing the slider writes it to the EW3280U."
+            : (next.first { $0.statusText == "Read failed" }?.detail ?? writeNote)
         diagnosticsJSON = Self.diagnostics(displays: displays, focus: focus, controls: controls, presets: presets)
     }
 
-    func setDraft(_ id: String, _ value: Double) {
-        var copy = drafts
-        copy[id] = value
-        drafts = copy
-    }
-
-    func commit(_ id: String) {
-        guard let control = controls.first(where: { $0.id == id }), control.adjustable,
-              let maximum = control.maximum, let current = control.current,
-              let code = StandardControl(rawValue: id)?.mccs else { return }
-        let requested = min(maximum, max(0, Int((drafts[id] ?? Double(current)).rounded())))
-        setDraft(id, Double(requested))
-        guard requested != current else { return }
-        writeNote = "Writing \(control.name.lowercased()) \(requested) to the EW3280U…"
+    func commitSlider(_ id: String, _ requested: Int) {
+        guard !writesInFlight.contains(id),
+              let control = controls.first(where: { $0.id == id }), control.adjustable,
+              let maximum = control.maximum,
+              let code = StandardControl(rawValue: id)?.mccs,
+              let value = SliderTracking.commitValue(requested: requested, current: control.current, maximum: maximum)
+        else { return }
+        writesInFlight.insert(id)
+        let monitor = focus?.name ?? "EW3280U"
+        statusLine = "\(monitor) · Writing \(control.name.lowercased()) \(value)…"
         Task {
             let outcome: Result<Int, Error> = await Task.detached {
                 do {
-                    let verified = try ArmedStandardWrite.set(code: code, value: UInt16(requested))
+                    let verified = try ArmedStandardWrite.set(code: code, value: UInt16(value))
                     return .success(Int(verified.readback))
                 } catch {
                     return .failure(error)
                 }
             }.value
+            writesInFlight.remove(id)
             switch outcome {
             case let .success(readback):
                 replace(id, current: readback, maximum: maximum, error: nil)
-                setDraft(id, Double(readback))
-                writeNote = "\(control.name) is \(readback). The monitor changed."
+                statusLine = "\(monitor) · \(control.name) write succeeded"
+                writeNote = "\(control.name) is \(readback)."
             case let .failure(error):
-                setDraft(id, Double(current))
+                statusLine = "\(monitor) · \(control.name) write failed"
                 writeNote = "\(control.name) was not changed. \(error)"
             }
         }
+    }
+
+    func confirmPreset() {
+        guard let id = activePresetID, let preset = presets.first(where: { $0.id == id }) else { return }
+        let monitor = focus?.name ?? "EW3280U"
+        statusLine = "\(monitor) · Applying \(preset.name)…"
+        Task {
+            let engine = PresetEngine(ledger: SessionLedger(directory: Self.ledgerDirectory()), displayKey: MenuReadout.ledgerKey)
+            let report = await engine.execute(preset, dryRun: false, armed: true, actuator: MenuActuator())
+            let succeeded = report.outcome == "complete" || report.outcome == "partialSuccess"
+            await loadReadings()
+            statusLine = succeeded ? "\(monitor) · \(preset.name) applied" : "\(monitor) · \(preset.name) was not applied"
+        }
+    }
+
+    func restore() {
+        let monitor = focus?.name ?? "EW3280U"
+        Task {
+            let ledger = SessionLedger(directory: Self.ledgerDirectory())
+            guard let session = ledger.authoritativeSession(displayKey: MenuReadout.ledgerKey) else {
+                statusLine = "\(monitor) · Nothing to restore"
+                return
+            }
+            let actuator = MenuActuator()
+            let current = await actuator.snapshot(keys: session.entries.map(\.setting))
+            let engine = PresetEngine(ledger: ledger, displayKey: MenuReadout.ledgerKey)
+            let report = await engine.restore(sessionID: session.sessionID, live: { current[$0] }, actuator: actuator, armed: true)
+            await loadReadings()
+            statusLine = report.outcome == "complete" ? "\(monitor) · Restore succeeded" : "\(monitor) · Restore \(report.outcome)"
+        }
+    }
+
+    private static func ledgerDirectory() -> URL {
+        let url = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent("Library/Application Support/PanelPilot/ledger", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
 
     func preview(_ preset: Preset) {
@@ -152,9 +177,6 @@ final class AppModel: ObservableObject {
                 current: current, maximum: maximum, error: error
             )
         }
-        if let focus {
-            statusLine = MenuReadout.statusLine(vendor: focus.vendorCode, edr: Self.edrText(focus), controls: controls)
-        }
     }
 
     private static func controlName(_ id: String) -> String {
@@ -164,17 +186,6 @@ final class AppModel: ObservableObject {
         case "volume": "Volume"
         default: id
         }
-    }
-
-    private static func edrText(_ display: DisplaySnapshot?) -> String {
-        guard let current = display?.edrCurrent else { return "EDR unread" }
-        return "EDR \(String(format: "%.2f", current))"
-    }
-
-    private static func idleStatus(_ display: DisplaySnapshot?, edr: String) -> String {
-        guard let display else { return "No display" }
-        if display.isBuiltin { return "\(display.name) · built-in · \(edr)" }
-        return "\(display.vendorCode) · \(edr) · not the EW3280U"
     }
 
     private static func diagnostics(displays: [DisplaySnapshot], focus: DisplaySnapshot?, controls: [MenuControlState], presets: [Preset]) -> String {
@@ -189,6 +200,67 @@ final class AppModel: ObservableObject {
             return "{}"
         }
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+private struct MenuActuator: SessionActuator {
+    func snapshot(keys: [String]) async -> [String: String] {
+        let report = await ReadOnlyProbe.run(includeCapabilities: false)
+        let display = DisplaySurvey.preferred(DisplaySurvey.online())
+        var values: [String: String] = [:]
+        for key in keys {
+            switch key {
+            case "macos.hdr":
+                if let display, MenuReadout.isEW3280U(vendorCode: display.vendorCode, modelID: display.modelID),
+                   let enabled = try? SkyLightHDRWriter.isEnabled(displayID: display.id) {
+                    values[key] = enabled ? HDRToggleState.on.rawValue : HDRToggleState.off.rawValue
+                } else {
+                    values[key] = HDRToggleState.unknown.rawValue
+                }
+            case "monitor.brightness":
+                values[key] = report.readings.first { $0.semantic == "brightness" }?.current.map(String.init) ?? "unknown"
+            case "monitor.contrast":
+                values[key] = report.readings.first { $0.semantic == "contrast" }?.current.map(String.init) ?? "unknown"
+            default:
+                values[key] = "unknown"
+            }
+        }
+        return values
+    }
+
+    func apply(setting: PresetSetting, armed: Bool) async -> ActuatorResult {
+        guard armed else { return .refused("not armed") }
+        do {
+            if setting.key == "macos.hdr", case let .bool(on) = setting.value {
+                guard let display = DisplaySurvey.preferred(DisplaySurvey.online()),
+                      MenuReadout.isEW3280U(vendorCode: display.vendorCode, modelID: display.modelID) else {
+                    return .failed("no EW3280U")
+                }
+                try SkyLightHDRWriter.setEnabled(on, displayID: display.id, armed: true)
+                return .applied(readback: on ? HDRToggleState.on.rawValue : HDRToggleState.off.rawValue)
+            }
+            if case let .percentRange(min, max) = setting.value, min <= max {
+                let code: UInt8? = setting.key == "monitor.brightness" ? 0x10 : setting.key == "monitor.contrast" ? 0x12 : nil
+                guard let code else { return .skipped("no standard code") }
+                let verified = try ArmedStandardWrite.set(code: code, value: UInt16((min + max) / 2))
+                return .applied(readback: String(verified.readback))
+            }
+            return .skipped("no live mapping")
+        } catch {
+            return .failed(String(describing: error))
+        }
+    }
+
+    func restore(setting: String, previous: String, armed: Bool) async -> ActuatorResult {
+        guard armed else { return .refused("not armed") }
+        if setting == "macos.hdr" {
+            guard let enabled = HDRRestore.intendedEnabled(previous: previous) else {
+                return .failed("HDR value \(previous) is not on or off. Nothing was sent.")
+            }
+            return await apply(setting: PresetSetting(key: setting, requirement: .required, value: .bool(enabled)), armed: true)
+        }
+        guard let number = Int(previous) else { return .failed("cannot restore \(setting)") }
+        return await apply(setting: PresetSetting(key: setting, requirement: .required, value: .percentRange(min: number, max: number)), armed: true)
     }
 }
 
