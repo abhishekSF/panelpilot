@@ -104,6 +104,85 @@ public struct DisplaySnapshot: Codable, Equatable, Identifiable, Sendable {
     public var isBenQ: Bool { vendorCode == "BNQ" }
 }
 
+public struct MenuControlState: Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var current: Int?
+    public var maximum: Int?
+    public var adjustable: Bool
+    public var statusText: String
+    public var detail: String
+
+    public init(id: String, name: String, current: Int?, maximum: Int?, adjustable: Bool, statusText: String, detail: String) {
+        self.id = id
+        self.name = name
+        self.current = current
+        self.maximum = maximum
+        self.adjustable = adjustable
+        self.statusText = statusText
+        self.detail = detail
+    }
+}
+
+public enum MenuReadout {
+    public static let sliderIDs = ["brightness", "contrast", "volume"]
+
+    public static func isEW3280U(vendorCode: String, modelID: UInt32) -> Bool {
+        vendorCode == "BNQ" && modelID == 0x7954
+    }
+
+    /// A slider is usable only after a successful read on this EW3280U.
+    /// Picture mode, Brightness Intelligence+, and HDRi stay out of this list.
+    public static func control(
+        id: String,
+        name: String,
+        isTarget: Bool,
+        outcome: String?,
+        current: Int?,
+        maximum: Int?,
+        error: String?
+    ) -> MenuControlState {
+        let allowed = sliderIDs.contains(id)
+        if isTarget && allowed, outcome == "read", let current, let maximum, maximum > 0 {
+            return MenuControlState(
+                id: id,
+                name: name,
+                current: current,
+                maximum: maximum,
+                adjustable: true,
+                statusText: "Read",
+                detail: "Releasing the slider writes this value to the EW3280U, then reads it back."
+            )
+        }
+        if let error, !error.isEmpty {
+            return MenuControlState(
+                id: id, name: name, current: nil, maximum: maximum, adjustable: false,
+                statusText: "Read failed",
+                detail: error
+            )
+        }
+        return MenuControlState(
+            id: id, name: name, current: nil, maximum: nil, adjustable: false,
+            statusText: isTarget ? "No reading" : "Unavailable",
+            detail: isTarget ? "No DDC value yet." : "This display is not the EW3280U."
+        )
+    }
+
+    public static func statusLine(vendor: String, edr: String, controls: [MenuControlState]) -> String {
+        let readable = controls.filter(\.adjustable)
+        if !readable.isEmpty {
+            let numbers = readable.map { "\($0.name) \($0.current ?? 0)" }.joined(separator: ", ")
+            let failures = controls.filter { $0.statusText == "Read failed" }.map { "\($0.name) failed" }
+            let suffix = failures.isEmpty ? "" : " · " + failures.joined(separator: ", ")
+            return "\(vendor) · \(edr) · \(numbers)\(suffix)"
+        }
+        if let failure = controls.first(where: { $0.statusText == "Read failed" }) {
+            return "\(vendor) · \(edr) · \(failure.name): \(failure.detail)"
+        }
+        return "\(vendor) · \(edr) · DDC unread"
+    }
+}
+
 public enum ControlCatalog {
     public static func controls(for display: DisplaySnapshot?, edrActive: Bool) -> [ControlDescriptor] {
         guard let display else {

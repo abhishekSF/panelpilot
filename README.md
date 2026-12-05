@@ -2,7 +2,7 @@
 
 A native macOS menu-bar instrument for a BenQ EW3280U. It is local, it has no account, and it does not change the display unless a write command is given an explicit flag. This repository does not claim that those writes have been shown to work on hardware.
 
-The menu is meant to read like a small status instrument: the monitor name, one status line, the preset, brightness, contrast, volume, the preset list, and restore. Each control carries a status — verified, supported but unverified, experimental, locked, unsupported, or unavailable — and a control with unknown hardware support is not presented as ready.
+The menu shows the monitor name, one status line, the preset, brightness, contrast, and volume, the preset list, and restore. On the EW3280U, a slider shows the value just read and can be released to write it back. Picture mode, Brightness Intelligence+, and HDRi stay unavailable. A control with no successful read shows the failure instead of a live slider.
 
 ## What is implemented
 

@@ -6,6 +6,45 @@ import PresetEngine
 import XCTest
 
 final class PacketTests: XCTestCase {
+    func testReadRetryStopsAfterABadFrameLimit() {
+        XCTAssertTrue(ReadRetry.shouldRetry("invalid(\"header\")", attempt: 0))
+        XCTAssertTrue(ReadRetry.shouldRetry("invalid(\"checksum\")", attempt: 1))
+        XCTAssertFalse(ReadRetry.shouldRetry("invalid(\"header\")", attempt: 2))
+        XCTAssertFalse(ReadRetry.shouldRetry("disconnected", attempt: 0))
+    }
+
+    func testMenuShowsASuccessfulEW3280UReadAndHidesOtherControls() {
+        let brightness = MenuReadout.control(
+            id: "brightness", name: "Brightness", isTarget: true,
+            outcome: "read", current: 100, maximum: 100, error: nil
+        )
+        XCTAssertTrue(brightness.adjustable)
+        XCTAssertEqual(brightness.current, 100)
+        let failed = MenuReadout.control(
+            id: "contrast", name: "Contrast", isTarget: true,
+            outcome: "error", current: nil, maximum: nil, error: "invalid(\"header\")"
+        )
+        XCTAssertFalse(failed.adjustable)
+        XCTAssertEqual(failed.statusText, "Read failed")
+        let picture = MenuReadout.control(
+            id: "pictureMode", name: "Picture mode", isTarget: true,
+            outcome: "read", current: 1, maximum: 20, error: nil
+        )
+        XCTAssertFalse(picture.adjustable)
+        let otherDisplay = MenuReadout.control(
+            id: "volume", name: "Volume", isTarget: false,
+            outcome: "read", current: 10, maximum: 50, error: nil
+        )
+        XCTAssertFalse(otherDisplay.adjustable)
+        let line = MenuReadout.statusLine(vendor: "BNQ", edr: "EDR 1.20", controls: [brightness, failed])
+        XCTAssertFalse(line.contains("unverified"))
+        XCTAssertTrue(line.contains("100"))
+        let failureLine = MenuReadout.statusLine(vendor: "BNQ", edr: "EDR 1.20", controls: [failed])
+        XCTAssertTrue(failureLine.contains("invalid"))
+        XCTAssertTrue(MenuReadout.isEW3280U(vendorCode: "BNQ", modelID: 0x7954))
+        XCTAssertFalse(MenuReadout.isEW3280U(vendorCode: "BNQ", modelID: 1))
+    }
+
     func testGetBrightnessIncludesSourceAddress() {
         XCTAssertEqual(DDCPacket.getVCP(0x10), [0x82, 0x01, 0x10, 0xAC])
         let omittedSource = 0x6E ^ 0x82 ^ 0x01 ^ 0x10

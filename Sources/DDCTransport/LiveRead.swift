@@ -290,8 +290,17 @@ public final class ReadOnlyAVTransport: DDCTransport, @unchecked Sendable {
     }
 }
 
+public enum ReadRetry {
+    /// A bad frame after EDID is common. Retry those, and stop after `limit` failures.
+    public static func shouldRetry(_ message: String, attempt: Int, limit: Int = 2) -> Bool {
+        guard attempt < limit else { return false }
+        let text = message.lowercased()
+        return text.contains("header") || text.contains("checksum") || text.contains("echo") || text.contains("quarantined")
+    }
+}
+
 public enum ReadOnlyProbe {
-    public static func run() async -> ReadOnlyProbeReport {
+    public static func run(includeCapabilities: Bool = true) async -> ReadOnlyProbeReport {
         var report = ReadOnlyProbeReport(
             schemaVersion: 1,
             label: "unverified-until-repeated",
@@ -362,18 +371,33 @@ public enum ReadOnlyProbe {
         report.chipAddress = String(format: "0x%02X", match.service.chipAddress)
 
         let transport = ReadOnlyAVTransport(symbols: symbols, service: match.service)
-        let channel = DDCChannel(transport: transport, timeoutNanoseconds: 2_000_000_000, failureLimit: 1)
+        let channel = DDCChannel(transport: transport, timeoutNanoseconds: 2_000_000_000, failureLimit: 4)
         let names: [UInt8: String] = [0x10: "brightness", 0x12: "contrast", 0x62: "volume"]
         var busAnswered = false
         for operation in ProbePlan.standardReads {
             guard case let .getVCP(code) = operation else { continue }
             let started = Date()
-            do {
-                let response = try await channel.send(operation)
+            var response: DDCResponse?
+            var lastError: String?
+            for attempt in 0..<3 {
+                do {
+                    response = try await channel.send(operation)
+                    lastError = nil
+                    break
+                } catch {
+                    lastError = String(describing: error)
+                    if ReadRetry.shouldRetry(lastError ?? "", attempt: attempt) {
+                        await channel.clearQuarantine()
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                        continue
+                    }
+                    break
+                }
+            }
+            if let response {
                 busAnswered = true
-                let reading = reading(for: code, name: names[code] ?? "vcp", response: response, started: started, raw: nil)
-                report.readings.append(reading)
-            } catch {
+                report.readings.append(reading(for: code, name: names[code] ?? "vcp", response: response, started: started, raw: nil))
+            } else {
                 report.readings.append(VCPReading(
                     semantic: names[code] ?? "vcp",
                     code: String(format: "0x%02X", code),
@@ -385,12 +409,11 @@ public enum ReadOnlyProbe {
                     rawHex: nil,
                     durationMs: milliseconds(since: started)
                 ))
-                report.errors.append("\(names[code] ?? "vcp") read failed: \(error). Remaining reads were not started.")
-                break
+                report.errors.append("\(names[code] ?? "vcp") read failed: \(lastError ?? "unknown")")
             }
         }
 
-        if busAnswered {
+        if includeCapabilities && busAnswered {
             var offset: UInt16 = 0
             var collected: [UInt8] = []
             var nullRetries = 0

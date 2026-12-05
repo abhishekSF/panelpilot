@@ -31,7 +31,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "PanelPilotApp",
-            dependencies: ["PanelPilotCore", "PresetEngine", "HDRAdapter", "MediaObserver"],
+            dependencies: ["DDCTransport", "PanelPilotCore", "PresetEngine", "HDRAdapter", "MediaObserver"],
             path: "Sources/PanelPilotApp"
         ),
         .testTarget(

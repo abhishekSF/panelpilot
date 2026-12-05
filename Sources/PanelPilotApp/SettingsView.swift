@@ -10,7 +10,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("PanelPilot")
                         .font(.system(size: 20, weight: .semibold))
-                    Text("A menu-bar instrument for the BenQ EW3280U. This window reads public display state and does not change the panel.")
+                    Text("A menu-bar instrument for the BenQ EW3280U. Releasing a brightness, contrast, or volume slider writes that value to the EW3280U.")
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -27,15 +27,15 @@ struct SettingsView: View {
 
                 rule
                 section("Controls") {
-                    ForEach(ControlCatalog.controls(for: model.focus, edrActive: DisplaySurvey.edrIsActive(model.focus))) { control in
+                    ForEach(model.controls) { control in
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
                                 Text(control.name)
                                     .font(.system(size: 13))
                                 Spacer()
-                                Text(control.status.title)
+                                Text(control.statusText)
                                     .font(.system(size: 12))
-                                    .foregroundStyle(control.status == .experimental ? InstrumentColor.amber : Color.secondary)
+                                    .foregroundStyle(.secondary)
                             }
                             Text(control.detail)
                                 .font(.system(size: 12))

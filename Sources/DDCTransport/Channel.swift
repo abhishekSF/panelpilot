@@ -50,6 +50,12 @@ public actor DDCChannel {
 
     public var isQuarantined: Bool { quarantined }
 
+    /// Lets a caller retry after a bad frame. A timeout still quarantines until this is called.
+    public func clearQuarantine() {
+        quarantined = false
+        consecutiveFailures = 0
+    }
+
     public func send(_ operation: DDCOperation) async throws -> DDCResponse {
         if quarantined { throw DDCError.quarantined }
         await acquire()

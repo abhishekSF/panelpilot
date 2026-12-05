@@ -40,7 +40,13 @@ struct MenuView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(model.controls) { control in
-                    ControlRow(control: control)
+                    ControlRow(model: model, control: control)
+                }
+                if model.controls.contains(where: \.adjustable) {
+                    Text(model.writeNote)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -102,30 +108,47 @@ struct MenuView: View {
 }
 
 struct ControlRow: View {
-    let control: ControlDescriptor
+    @ObservedObject var model: AppModel
+    let control: MenuControlState
 
     var body: some View {
+        let upper = Double(max(control.maximum ?? 1, 1))
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(control.name)
                     .font(.system(size: 13))
                 Spacer()
-                Text("—")
+                Text(readout)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
             }
-            Slider(value: .constant(0), in: 0...1)
-                .disabled(true)
-                .controlSize(.small)
-                .opacity(0.55)
-            Text(control.status.title)
+            Slider(
+                value: Binding(
+                    get: { model.drafts[control.id] ?? Double(control.current ?? 0) },
+                    set: { model.setDraft(control.id, $0) }
+                ),
+                in: 0...upper,
+                step: 1,
+                onEditingChanged: { editing in
+                    if !editing { model.commit(control.id) }
+                }
+            )
+            .disabled(!control.adjustable)
+            .controlSize(.small)
+            Text(control.adjustable ? control.statusText : control.detail)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .lineLimit(2)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(control.name)
-        .accessibilityValue("\(control.status.title). No verified reading.")
-        .accessibilityHint(control.detail)
+        .accessibilityValue(control.adjustable ? "\(readout) of \(control.maximum ?? 0). \(control.detail)" : control.detail)
+    }
+
+    private var readout: String {
+        if let shown = model.drafts[control.id] ?? control.current.map(Double.init) {
+            return "\(Int(shown.rounded()))"
+        }
+        return "—"
     }
 }
